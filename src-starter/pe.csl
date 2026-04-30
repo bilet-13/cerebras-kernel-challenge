@@ -16,10 +16,11 @@ const CB_FINAL:   local_task_id = @get_local_task_id(11);
 var query_symbol = @zeros([d_dim]f32);
 var db_symbol = @zeros([rows_per_pe * d_dim]f32);
 
-// 本地 Top-K：不維護排序，只保證是當前最小的 K 個
+// 本地 Top-K
 var local_dist = @zeros([K]f32);
 var local_idx = @zeros([K]u32);
 
+// --- 打包專用緩衝區 ---
 const pack_k: u16 = 2 * K;
 var local_pack = @zeros([pack_k]u32);
 
@@ -29,45 +30,20 @@ var row_pack = @zeros([row_pack_k]u32);
 const grid_pack_k: u16 = P * row_pack_k;
 var grid_pack = @zeros([grid_pack_k]u32);
 
+// 最終輸出 (只在 PE(P-1, P-1) 有效)
 var out_dist = @zeros([K]f32);
 var out_idx = @zeros([K]u32);
-
-// Merge 暫存區
-var tmp_dist = @zeros([K]f32);
-var tmp_idx = @zeros([K]u32);
 
 var px: u16 = 0;
 var py: u16 = 0;
 
-// === 輔助：對 K 個元素做 insertion sort（只做一次）===
-fn sort_local_k() void {
-    var i: u16 = 1;
-    while (i < K) : (i += 1) {
-        var key_dist = local_dist[i];
-        var key_idx = local_idx[i];
-        var j: u16 = i;
-        
-        while (j > 0) {
-            var prev: u16 = j - 1;
-            if (local_dist[prev] < key_dist) break;
-            if (local_dist[prev] == key_dist and local_idx[prev] < key_idx) break;
-            local_dist[j] = local_dist[prev];
-            local_idx[j] = local_idx[prev];
-            j = prev;
-        }
-        
-        local_dist[j] = key_dist;
-        local_idx[j] = key_idx;
-    }
-}
-
+// === 1. 主進入點：計算與 X 軸 Gather ===
 fn compute() void {
     mpi_x.init();
     mpi_y.init();
     px = mpi_x.pe_id;
     py = mpi_y.pe_id;
 
-    // 初始化為 +inf
     var i: u16 = 0;
     while (i < K) : (i += 1) {
         local_dist[i] = @as(f32, 0x7F7FFFFF);
@@ -76,7 +52,6 @@ fn compute() void {
 
     var global_base: u32 = (@as(u32, py) * @as(u32, P) + @as(u32, px)) * @as(u32, rows_per_pe);
 
-    // === 核心優化：用「找最大值替換」取代每 row 的 insertion sort ===
     var row: u16 = 0;
     while (row < rows_per_pe) : (row += 1) {
         var dist: f32 = 0.0;
@@ -87,32 +62,26 @@ fn compute() void {
         }
 
         var g_idx: u32 = global_base + @as(u32, row);
-
-        // 找目前 local_dist 中的最大值（最差的）
-        var worst_pos: u16 = 0;
-        var worst_val: f32 = local_dist[0];
-        i = 1;
-        while (i < K) : (i += 1) {
-            if (local_dist[i] > worst_val) {
-                worst_val = local_dist[i];
-                worst_pos = i;
-            }
+        var pos: u16 = K;
+        while (pos > 0) {
+            var prev: u16 = pos - 1;
+            if (local_dist[prev] < dist) break;
+            if (local_dist[prev] == dist and local_idx[prev] < g_idx) break;
+            pos = prev;
         }
-
-        // 如果新值比最大值小，替換
-        if (dist < worst_val) {
-            local_dist[worst_pos] = dist;
-            local_idx[worst_pos] = g_idx;
-        } else if (dist == worst_val and g_idx < local_idx[worst_pos]) {
-            local_dist[worst_pos] = dist;
-            local_idx[worst_pos] = g_idx;
+        if (pos < K) {
+            var j: u16 = K - 1;
+            while (j > pos) {
+                local_dist[j] = local_dist[j-1];
+                local_idx[j] = local_idx[j-1];
+                j -= 1;
+            }
+            local_dist[pos] = dist;
+            local_idx[pos] = g_idx;
         }
     }
 
-    // 最後只 sort 一次
-    sort_local_k();
-
-    // pack 到 local_pack
+    // 利用指標轉型，將 f32 和 u32 直接寫入同一段 SRAM
     var pack_f32 = @ptrcast([*]f32, &local_pack);
     i = 0;
     while (i < K) : (i += 1) {
@@ -120,17 +89,21 @@ fn compute() void {
         local_pack[K + i] = local_idx[i];
     }
 
+    // 往最右邊的 PE (P - 1) 集中
     mpi_x.gather(P - 1, @ptrcast([*]u32, &local_pack), @ptrcast([*]u32, &row_pack), pack_k, CB_Y_GATHER);
 }
 
+// === 2. Y 軸 Gather ===
 task cb_y_gather() void {
     if (px == P - 1) {
+        // 往最下方的 PE (P - 1) 集中
         mpi_y.gather(P - 1, @ptrcast([*]u32, &row_pack), @ptrcast([*]u32, &grid_pack), row_pack_k, CB_FINAL);
     } else {
         @activate(EXIT_TASK);
     }
 }
 
+// === 3. 最終解包與排序 ===
 task cb_final() void {
     if (py == P - 1) {
         var i: u16 = 0;
@@ -144,37 +117,31 @@ task cb_final() void {
 
         var p: u16 = 0;
         while (p < total_pes) : (p += 1) {
-            var p_out: u16 = 0;
-            var p_in: u16 = 0;
-            var p_tmp: u16 = 0;
-
-            while (p_tmp < K) {
-                var d_out = out_dist[p_out];
-                var i_out = out_idx[p_out];
-                
-                var d_in = grid_f32[p * pack_k + p_in];
-                var i_in = grid_pack[p * pack_k + K + p_in];
-
-                var take_out = false;
-                if (d_out < d_in) { take_out = true; }
-                else if (d_out == d_in and i_out < i_in) { take_out = true; }
-
-                if (take_out) {
-                    tmp_dist[p_tmp] = d_out;
-                    tmp_idx[p_tmp] = i_out;
-                    p_out += 1;
-                } else {
-                    tmp_dist[p_tmp] = d_in;
-                    tmp_idx[p_tmp] = i_in;
-                    p_in += 1;
-                }
-                p_tmp += 1;
-            }
             
-            var k_idx: u16 = 0;
-            while (k_idx < K) : (k_idx += 1) {
-                out_dist[k_idx] = tmp_dist[k_idx];
-                out_idx[k_idx] = tmp_idx[k_idx];
+            // 變數已改為 k_id，避開內建型別 i2
+            var k_id: u16 = 0;
+            while (k_id < K) : (k_id += 1) {
+                var d = grid_f32[p * pack_k + k_id];
+                var idx = grid_pack[p * pack_k + K + k_id];
+
+                var pos: u16 = K;
+                while (pos > 0) {
+                    var prev: u16 = pos - 1;
+                    if (out_dist[prev] < d) break;
+                    if (out_dist[prev] == d and out_idx[prev] < idx) break;
+                    pos = prev;
+                }
+
+                if (pos < K) {
+                    var j: u16 = K - 1;
+                    while (j > pos) {
+                        out_dist[j] = out_dist[j-1];
+                        out_idx[j] = out_idx[j-1];
+                        j -= 1;
+                    }
+                    out_dist[pos] = d;
+                    out_idx[pos] = idx;
+                }
             }
         }
     }
