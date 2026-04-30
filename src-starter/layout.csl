@@ -1,0 +1,47 @@
+param P: u16 = 4;
+param d_dim: u16 = 32;
+param rows_per_pe: u16 = 128;
+param K: u16 = 16;
+
+// 1. 取得 Host 通訊 (Memcpy) 的路由參數
+const memcpy = @import_module("<memcpy/get_params>", .{
+    .width = P,
+    .height = P
+});
+
+// 2. 取得 Collectives 2D (跨核心通訊) 的路由參數
+const c2d = @import_module("<collectives_2d/params>");
+
+layout {
+    @set_rectangle(P, P);
+
+    for (@range(u16, P)) |x| {
+        // SDK 2.10.0 memcpy 只吃 x 參數 (代表 PE ID)
+        const memcpy_params = memcpy.get_params(x);
+        
+        for (@range(u16, P)) |y| {
+            // 照抄官方的 entrypoints 與 colors 設定
+            const c2d_params = c2d.get_params(x, y, .{
+                .x_colors      = .{ @get_color(0),         @get_color(1) },
+                .x_entrypoints = .{ @get_local_task_id(14), @get_local_task_id(15) },
+                .y_colors      = .{ @get_color(4),         @get_color(5) },
+                .y_entrypoints = .{ @get_local_task_id(16), @get_local_task_id(17) },
+            });
+
+            @set_tile_code(x, y, "pe.csl", .{
+                .memcpy_params = memcpy_params,
+                .c2d_params = c2d_params,
+                .P = P,
+                .d_dim = d_dim,
+                .rows_per_pe = rows_per_pe,
+                .K = K
+            });
+        }
+    }
+
+    @export_name("query_symbol", [*]f32, true);
+    @export_name("db_symbol", [*]f32, true);
+    @export_name("out_dist", [*]f32, true);
+    @export_name("out_idx", [*]u32, true);
+    @export_name("compute", fn()void);
+}

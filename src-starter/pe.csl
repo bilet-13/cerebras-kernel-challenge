@@ -1,0 +1,203 @@
+param memcpy_params;
+param c2d_params;
+param P: u16;
+param d_dim: u16;
+param rows_per_pe: u16;
+param K: u16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const mpi_x = @import_module("<collectives_2d/pe>", .{ .dim_params = c2d_params.x });
+const mpi_y = @import_module("<collectives_2d/pe>", .{ .dim_params = c2d_params.y });
+
+const EXIT_TASK:  local_task_id = @get_local_task_id(9);
+const CB_Y_GATHER:local_task_id = @get_local_task_id(10);
+const CB_FINAL:   local_task_id = @get_local_task_id(11);
+
+var query_symbol = @zeros([d_dim]f32);
+var db_symbol = @zeros([rows_per_pe * d_dim]f32);
+
+// 本地 Top-K：不維護排序，只保證是當前最小的 K 個
+var local_dist = @zeros([K]f32);
+var local_idx = @zeros([K]u32);
+
+const pack_k: u16 = 2 * K;
+var local_pack = @zeros([pack_k]u32);
+
+const row_pack_k: u16 = P * pack_k;
+var row_pack = @zeros([row_pack_k]u32);
+
+const grid_pack_k: u16 = P * row_pack_k;
+var grid_pack = @zeros([grid_pack_k]u32);
+
+var out_dist = @zeros([K]f32);
+var out_idx = @zeros([K]u32);
+
+// Merge 暫存區
+var tmp_dist = @zeros([K]f32);
+var tmp_idx = @zeros([K]u32);
+
+var px: u16 = 0;
+var py: u16 = 0;
+
+// === 輔助：對 K 個元素做 insertion sort（只做一次）===
+fn sort_local_k() void {
+    var i: u16 = 1;
+    while (i < K) : (i += 1) {
+        var key_dist = local_dist[i];
+        var key_idx = local_idx[i];
+        var j: u16 = i;
+        
+        while (j > 0) {
+            var prev: u16 = j - 1;
+            if (local_dist[prev] < key_dist) break;
+            if (local_dist[prev] == key_dist and local_idx[prev] < key_idx) break;
+            local_dist[j] = local_dist[prev];
+            local_idx[j] = local_idx[prev];
+            j = prev;
+        }
+        
+        local_dist[j] = key_dist;
+        local_idx[j] = key_idx;
+    }
+}
+
+fn compute() void {
+    mpi_x.init();
+    mpi_y.init();
+    px = mpi_x.pe_id;
+    py = mpi_y.pe_id;
+
+    // 初始化為 +inf
+    var i: u16 = 0;
+    while (i < K) : (i += 1) {
+        local_dist[i] = @as(f32, 0x7F7FFFFF);
+        local_idx[i] = @as(u32, 0xFFFFFFFF);
+    }
+
+    var global_base: u32 = (@as(u32, py) * @as(u32, P) + @as(u32, px)) * @as(u32, rows_per_pe);
+
+    // === 核心優化：用「找最大值替換」取代每 row 的 insertion sort ===
+    var row: u16 = 0;
+    while (row < rows_per_pe) : (row += 1) {
+        var dist: f32 = 0.0;
+        var dim: u16 = 0;
+        while (dim < d_dim) : (dim += 1) {
+            var diff = db_symbol[row * d_dim + dim] - query_symbol[dim];
+            dist += diff * diff;
+        }
+
+        var g_idx: u32 = global_base + @as(u32, row);
+
+        // 找目前 local_dist 中的最大值（最差的）
+        var worst_pos: u16 = 0;
+        var worst_val: f32 = local_dist[0];
+        i = 1;
+        while (i < K) : (i += 1) {
+            if (local_dist[i] > worst_val) {
+                worst_val = local_dist[i];
+                worst_pos = i;
+            }
+        }
+
+        // 如果新值比最大值小，替換
+        if (dist < worst_val) {
+            local_dist[worst_pos] = dist;
+            local_idx[worst_pos] = g_idx;
+        } else if (dist == worst_val and g_idx < local_idx[worst_pos]) {
+            local_dist[worst_pos] = dist;
+            local_idx[worst_pos] = g_idx;
+        }
+    }
+
+    // 最後只 sort 一次
+    sort_local_k();
+
+    // pack 到 local_pack
+    var pack_f32 = @ptrcast([*]f32, &local_pack);
+    i = 0;
+    while (i < K) : (i += 1) {
+        pack_f32[i] = local_dist[i];
+        local_pack[K + i] = local_idx[i];
+    }
+
+    mpi_x.gather(P - 1, @ptrcast([*]u32, &local_pack), @ptrcast([*]u32, &row_pack), pack_k, CB_Y_GATHER);
+}
+
+task cb_y_gather() void {
+    if (px == P - 1) {
+        mpi_y.gather(P - 1, @ptrcast([*]u32, &row_pack), @ptrcast([*]u32, &grid_pack), row_pack_k, CB_FINAL);
+    } else {
+        @activate(EXIT_TASK);
+    }
+}
+
+task cb_final() void {
+    if (py == P - 1) {
+        var i: u16 = 0;
+        while (i < K) : (i += 1) {
+            out_dist[i] = @as(f32, 0x7F7FFFFF);
+            out_idx[i] = @as(u32, 0xFFFFFFFF);
+        }
+
+        var grid_f32 = @ptrcast([*]f32, &grid_pack);
+        const total_pes = P * P;
+
+        var p: u16 = 0;
+        while (p < total_pes) : (p += 1) {
+            var p_out: u16 = 0;
+            var p_in: u16 = 0;
+            var p_tmp: u16 = 0;
+
+            while (p_tmp < K) {
+                var d_out = out_dist[p_out];
+                var i_out = out_idx[p_out];
+                
+                var d_in = grid_f32[p * pack_k + p_in];
+                var i_in = grid_pack[p * pack_k + K + p_in];
+
+                var take_out = false;
+                if (d_out < d_in) { take_out = true; }
+                else if (d_out == d_in and i_out < i_in) { take_out = true; }
+
+                if (take_out) {
+                    tmp_dist[p_tmp] = d_out;
+                    tmp_idx[p_tmp] = i_out;
+                    p_out += 1;
+                } else {
+                    tmp_dist[p_tmp] = d_in;
+                    tmp_idx[p_tmp] = i_in;
+                    p_in += 1;
+                }
+                p_tmp += 1;
+            }
+            
+            var k_idx: u16 = 0;
+            while (k_idx < K) : (k_idx += 1) {
+                out_dist[k_idx] = tmp_dist[k_idx];
+                out_idx[k_idx] = tmp_idx[k_idx];
+            }
+        }
+    }
+    @activate(EXIT_TASK);
+}
+
+task f_exit() void {
+    sys_mod.unblock_cmd_stream();
+}
+
+var ptr_query: [*]f32 = &query_symbol;
+var ptr_db: [*]f32 = &db_symbol;
+var ptr_out_dist: [*]f32 = &out_dist;
+var ptr_out_idx: [*]u32 = &out_idx;
+
+comptime {
+    @bind_local_task(cb_y_gather, CB_Y_GATHER);
+    @bind_local_task(cb_final, CB_FINAL);
+    @bind_local_task(f_exit, EXIT_TASK);
+
+    @export_symbol(ptr_query, "query_symbol");
+    @export_symbol(ptr_db, "db_symbol");
+    @export_symbol(ptr_out_dist, "out_dist");
+    @export_symbol(ptr_out_idx, "out_idx");
+    @export_symbol(compute, "compute");
+}
